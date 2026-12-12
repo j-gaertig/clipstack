@@ -10,7 +10,7 @@
   <title>Clipstack</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" href="icon-180.png">
-  <link rel="stylesheet" href="app.css?v=19">
+  <link rel="stylesheet" href="app.css?v=20">
 </head>
 <body class="no-sheet">
   <header id="toolbar">
@@ -33,6 +33,7 @@
     </div>
   </header>
   <div id="menu" role="menu" hidden>
+    <button id="connect" role="menuitem">Pair with PC</button>
     <button id="blank" role="menuitem"><i data-icon="filePlus"></i><span>New blank page</span></button>
     <button id="fit" role="menuitem"><i data-icon="fit"></i><span>Fit to screen</span></button>
     <div class="sep"></div>
@@ -59,8 +60,9 @@
     <div>On the PC: Super+V → tablet icon. Enter the 6-digit code shown there. You only need to do this once.</div>
     <input id="pairCode" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000">
     <button type="submit" class="pill primary">Pair</button>
+    <button type="button" id="offline" class="pill">Work offline</button>
     <div id="pairError"></div>
   </form>
-  <script type="module" src="app.js?v=19"></script>
+  <script type="module" src="app.js?v=20"></script>
 </body>
 </html>

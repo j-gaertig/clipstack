@@ -207,6 +207,11 @@ impl DrawingServer {
     /// URL to open on the iPad: the LAN address (the `.local` name doesn't
     /// resolve on devices running Tailscale), else the mDNS name.
     pub fn url(&self) -> String {
+        if let Ok(value) = std::env::var("CLIPSTACK_DRAWING_URL")
+            && let Some(url) = https_origin(&value)
+        {
+            return url;
+        }
         let host = lan_ip().or_else(mdns_name).unwrap_or_else(|| "localhost".into());
         self.url_for(&host)
     }
@@ -214,6 +219,18 @@ impl DrawingServer {
     fn url_for(&self, host: &str) -> String {
         format!("http://{host}:{}/", self.port)
     }
+}
+
+/// An optional HTTPS reverse proxy serving the drawing app at its root.
+fn https_origin(value: &str) -> Option<String> {
+    let url = url::Url::parse(value).ok()?;
+    (url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then(|| url.to_string())
 }
 
 fn mdns_name() -> Option<String> {
@@ -340,6 +357,7 @@ pub type Received = Arc<dyn Fn(Vec<u8>, bool) + Send + Sync>;
 pub fn start(on_received: Received) -> Result<DrawingServer, String> {
     let port = std::env::var("COSMIC_CLIPBOARD_DRAWING_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
     let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|e| format!("Port {port} unavailable: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let server = Server::http("127.0.0.1:0").map_err(|e| format!("drawing server: {e}"))?;
     let inner = server.server_addr().to_ip().ok_or("drawing server has no address")?;
     std::thread::Builder::new()
@@ -490,11 +508,17 @@ fn text(status: u16, body: &str) -> Response<Cursor<Vec<u8>>> {
 }
 
 fn handle_request(state: &DrawingServer, mut request: Request, on_received: &Received) {
+    let response = response_for(state, &mut request, on_received);
+    let _ = request.respond(response);
+}
+
+fn response_for(state: &DrawingServer, request: &mut Request, on_received: &Received) -> Response<Cursor<Vec<u8>>> {
     let path = request.url().split('?').next().unwrap_or("/").to_string();
-    let no_store = header("Cache-Control", "no-store");
 
     let method = request.method().clone();
     let response = match (method, path.as_str()) {
+        (Method::Get, "/sw.js") => Response::from_string(include_str!("../web/sw.js"))
+            .with_header(header("Content-Type", "text/javascript; charset=utf-8")),
         (Method::Get, "/manifest.webmanifest") => {
             let manifest = serde_json::json!({
                 "name": "Clipstack",
@@ -514,13 +538,13 @@ fn handle_request(state: &DrawingServer, mut request: Request, on_received: &Rec
         }
         (Method::Get, p) if ASSETS.iter().any(|(a, _, _)| *a == p) => {
             let (_, mime, data) = ASSETS.iter().find(|(a, _, _)| *a == p).unwrap();
-            Response::from_data(data.to_vec()).with_header(header("Content-Type", mime)).with_header(no_store)
+            Response::from_data(data.to_vec()).with_header(header("Content-Type", mime))
         }
         (Method::Post, "/api/pair") => {
             let mut body = String::new();
             let _ = request.as_reader().take(256).read_to_string(&mut body);
             let code: String = body.chars().filter(char::is_ascii_digit).collect();
-            let agent = request_header(&request, "User-Agent").unwrap_or_default();
+            let agent = request_header(request, "User-Agent").unwrap_or_default();
             match pair(state, &code, &agent) {
                 Ok(token) => Response::from_string(serde_json::json!({ "token": token }).to_string())
                     .with_header(header("Content-Type", "application/json"))
@@ -531,19 +555,17 @@ fn handle_request(state: &DrawingServer, mut request: Request, on_received: &Rec
                 Err(msg) => text(403, msg),
             }
         }
-        _ if path.starts_with("/api/") && !authorized(state, &request) => text(401, "Device not paired"),
+        _ if path.starts_with("/api/") && !authorized(state, request) => text(401, "Device not paired"),
         (Method::Get, "/api/state") => {
-            let shared = state.shared.lock().unwrap();
             let host = hostname();
+            let shared = state.shared.lock().unwrap();
             let body = match &shared.job {
                 Some(job) => serde_json::json!({
-                    "id": job.id, "width": job.width, "height": job.height, "host": host
+                    "id": job.id, "width": job.width, "height": job.height, "host": host, "seq": shared.seq
                 }),
-                None => serde_json::json!({ "id": null, "host": host }),
+                None => serde_json::json!({ "id": null, "host": host, "seq": shared.seq }),
             };
-            Response::from_string(body.to_string())
-                .with_header(header("Content-Type", "application/json"))
-                .with_header(no_store)
+            Response::from_string(body.to_string()).with_header(header("Content-Type", "application/json"))
         }
         // Long poll: answers as soon as a new image is offered or after 20 s.
         // `since=-1` only returns the current seq.
@@ -564,9 +586,7 @@ fn handle_request(state: &DrawingServer, mut request: Request, on_received: &Rec
                 shared.events.iter().filter(|(n, _)| *n as i64 > since).map(|(_, k)| *k).collect()
             };
             let body = serde_json::json!({ "seq": shared.seq, "events": events });
-            Response::from_string(body.to_string())
-                .with_header(header("Content-Type", "application/json"))
-                .with_header(no_store)
+            Response::from_string(body.to_string()).with_header(header("Content-Type", "application/json"))
         }
         (Method::Get, p) if p.starts_with("/api/image/") => {
             let id: Option<u64> = p.trim_start_matches("/api/image/").parse().ok();
@@ -575,9 +595,7 @@ fn handle_request(state: &DrawingServer, mut request: Request, on_received: &Rec
                 shared.job.as_ref().filter(|j| Some(j.id) == id).map(|j| j.png.clone())
             };
             match png {
-                Some(png) => Response::from_data(png.to_vec())
-                    .with_header(header("Content-Type", "image/png"))
-                    .with_header(no_store),
+                Some(png) => Response::from_data(png.to_vec()).with_header(header("Content-Type", "image/png")),
                 None => text(404, "Image no longer available"),
             }
         }
@@ -595,12 +613,70 @@ fn handle_request(state: &DrawingServer, mut request: Request, on_received: &Rec
         }
         _ => text(404, "Not found"),
     };
-    let _ = request.respond(response);
+    // A LAN HTTP origin can use the browser cache, but not a service worker.
+    // Never cache API responses, including pairing, errors and image data.
+    let cache = match path.as_str() {
+        _ if response.status_code().0 != 200 => "no-store",
+        "/sw.js" => "no-cache",
+        "/" | "/index.html" | "/manifest.webmanifest" => "private, max-age=604800, stale-if-error=2592000",
+        p if ASSETS.iter().any(|(a, _, _)| *a == p) => "private, max-age=31536000",
+        _ => "no-store",
+    };
+    response.with_header(header("Cache-Control", cache))
 }
 
 #[cfg(test)]
 mod tests {
+    use tiny_http::TestRequest;
+
     use super::*;
+
+    #[test]
+    fn offline_assets_are_cacheable_but_live_data_is_not() {
+        let server = DrawingServer { shared: Arc::default(), changed: Arc::default(), port: 0 };
+        let received: Received = Arc::new(|_, _| panic!("unexpected submission"));
+        let get = |path: &str| {
+            let mut request = TestRequest::new().with_path(path).into();
+            response_for(&server, &mut request, &received)
+        };
+        let policy = |res: &Response<Cursor<Vec<u8>>>| {
+            res.headers().iter().find(|h| h.field.equiv("Cache-Control")).unwrap().value.to_string()
+        };
+        for path in ["/", "/index.html", "/app.js?v=20", "/draw.js?v=20", "/app.css?v=20", "/manifest.webmanifest"] {
+            let res = get(path);
+            assert_eq!(res.status_code().0, 200);
+            assert!(policy(&res).contains("max-age="));
+        }
+        assert_eq!(policy(&get("/sw.js")), "no-cache");
+        assert_eq!(policy(&get("/api/state")), "no-store");
+
+        let now = crate::history::now();
+        server.shared.lock().unwrap().devices.push(Device {
+            token: "test".into(),
+            name: "iPad".into(),
+            paired: now,
+            agent: String::new(),
+            last_seen: now,
+            saved_seen: now,
+        });
+        assert!(server.offer_png(include_bytes!("../web/icon-180.png").to_vec()));
+        let res = get("/api/state?t=test");
+        assert_eq!(policy(&res), "no-store");
+        let state: serde_json::Value = serde_json::from_reader(res.into_reader()).unwrap();
+        assert_eq!(state["seq"], 1);
+        let image = get(&format!("/api/image/{}?t=test", state["id"]));
+        assert_eq!(image.status_code().0, 200);
+        assert_eq!(policy(&image), "no-store");
+        assert_eq!(policy(&get("/api/events?since=0&t=test")), "no-store");
+    }
+
+    #[test]
+    fn drawing_proxy_must_serve_the_app_at_the_https_root() {
+        assert_eq!(https_origin("https://pad.example:9443").as_deref(), Some("https://pad.example:9443/"));
+        for url in ["http://pad.example", "https://pad.example/pad", "https://pad.example/?x", "not a URL"] {
+            assert_eq!(https_origin(url), None);
+        }
+    }
 
     #[test]
     fn parses_query() {

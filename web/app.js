@@ -1,4 +1,9 @@
-import { createSheet } from './draw.js?v=19';
+import { createSheet } from './draw.js?v=20';
+
+if ('serviceWorker' in navigator && window.isSecureContext) {
+  navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
+    .catch((err) => console.warn('Offline cache unavailable', err));
+}
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -43,6 +48,11 @@ const savePrefs = () => localStorage.setItem('prefs2', JSON.stringify(prefs));
 let online = false;
 function setConnected(on) {
   online = on;
+  if (!on && !$('banner').hidden) {
+    $('banner').hidden = true;
+    latestId = null;
+  }
+  $('connect').hidden = on;
   $('submitConn').textContent = on ? 'Connected' : 'Disconnected';
   if (!sending) $('submit').disabled = !sheet || !online;
 }
@@ -50,7 +60,8 @@ let sending = false;
 
 function api(path, init = {}) {
   const headers = { ...(init.headers || {}), ...(token ? { 'X-Token': token } : {}) };
-  return fetch(path, { ...init, headers, cache: 'no-store' });
+  const signal = init.signal || AbortSignal.timeout?.(30000);
+  return fetch(path, { ...init, headers, signal, cache: 'no-store' });
 }
 
 const dirty = () => !!sheet && (sheet.busy || (sheet.strokeCount > 0 && sheet.revision !== submittedRev));
@@ -84,11 +95,17 @@ async function idb(mode, fn, store = 'draft') {
   });
 }
 let saveTimer = 0;
-function writeDraft() {
+function writeDraft(newPage = false) {
   clearTimeout(saveTimer);
   saveTimer = 0;
   if (!sheet || !page) return;
-  idb('readwrite', (s) => s.put({ ...page, strokes: sheet.strokes(), board: sheet.board(), rev: sheet.revision, submittedRev }, 'meta'));
+  const meta = { ...page, strokes: sheet.strokes(), board: sheet.board(), rev: sheet.revision, submittedRev };
+  const image = background;
+  idb('readwrite', (s) => {
+    // A page switch must never leave the previous ink on the new background.
+    if (newPage) s.put(image, 'image');
+    return s.put(meta, 'meta');
+  });
 }
 function saveDraft() {
   clearTimeout(saveTimer);
@@ -96,7 +113,6 @@ function saveDraft() {
 }
 // IPadOS may kill the app any time it is in the background
 const flushDraft = () => { if (saveTimer) writeDraft(); };
-const saveBackground = (blob) => idb('readwrite', (s) => s.put(blob, 'image'));
 
 // ---------------------------------------------------------------- toolbar
 function buildToolbar() {
@@ -231,26 +247,30 @@ function open(image, width, height, id, strokes = null, board = null, rev = 0) {
 }
 
 async function openFromPc(state) {
+  const previous = sheet, revision = sheet?.revision;
   try {
     const res = await api(`api/image/${state.id}`);
     if (!res.ok) throw new Error();
     const blob = await res.blob();
     const key = await hashBlob(blob);
     const known = await idb('readonly', (s) => s.get(key), 'edits');
+    const bg = known ? known.bg : blob;
+    const img = bg ? await createImageBitmap(bg) : null;
+    if (latestId !== state.id || previous !== sheet || sheet?.busy || revision !== sheet?.revision) {
+      img?.close();
+      if (latestId === state.id && dirty()) showOffer(state);
+      return;
+    }
+    background = bg;
     if (known) {
-      const img = known.bg ? await createImageBitmap(known.bg) : null;
-      background = known.bg;
       open(img, known.width, known.height, state.id, known.strokes);
       submittedRev = sheet.revision;  // exactly what the PC has: nothing unsent
-      saveBackground(known.bg);
     } else {
-      const img = await createImageBitmap(blob);
-      background = blob;
       open(img, state.width, state.height, state.id);
-      saveBackground(blob);
     }
-    saveDraft();
+    writeDraft(true);
   } catch {
+    if (latestId === state.id) latestId = null;
     toast('Could not load the image');
   }
 }
@@ -261,8 +281,7 @@ function openBlank() {
   const width = 2048, height = Math.round(width / ratio);
   background = null;
   open(null, width, height, null);
-  saveBackground(null);
-  saveDraft();
+  writeDraft(true);
 }
 
 async function restoreDraft() {
@@ -270,7 +289,10 @@ async function restoreDraft() {
   if (!meta || !meta.width) return;
   const blob = await idb('readonly', (s) => s.get('image'));
   const img = blob ? await createImageBitmap(blob).catch(() => null) : null;
-  if (blob && !img) return;
+  if (sheet || (blob && !img)) {
+    img?.close();
+    return;
+  }
   background = blob || null;
   open(img, meta.width, meta.height, meta.id, meta.strokes, meta.board, meta.rev);
   submittedRev = meta.submittedRev ?? -1;
@@ -283,40 +305,58 @@ function showPairing(show) {
   if (show) setConnected(false);
 }
 
-async function checkState() {
-  const res = await api('api/state');
-  if (res.status === 401) { showPairing(true); return false; }
-  showPairing(false);
-  const state = await res.json();
-  setConnected(true);
-  if (!state.id || state.id === latestId) return true;
-  latestId = state.id;
-  if (page && page.id === state.id) return true;
-  if (dirty() && dismissedId !== state.id) {
-    $('banner').hidden = false;
-    $('bannerLoad').onclick = () => openFromPc(state);
-    $('bannerLater').onclick = () => { dismissedId = state.id; $('banner').hidden = true; };
-  } else if (!dirty()) {
-    openFromPc(state);
-  }
-  return true;
+function showOffer(state) {
+  $('banner').hidden = false;
+  $('bannerLoad').onclick = () => openFromPc(state);
+  $('bannerLater').onclick = () => { dismissedId = state.id; $('banner').hidden = true; };
 }
 
-// Long poll: new images show up immediately.
+function offerImage(state) {
+  if (state.id === latestId) return;
+  latestId = state.id;
+  $('banner').hidden = true;
+  if (!state.id || page?.id === state.id) return;
+  if (!dirty()) openFromPc(state);
+  else if (dismissedId !== state.id) showOffer(state);
+}
+
+// Restart the same poll on wake instead of racing a suspended request.
+let poll;
+let pairingDismissed = false;
+async function pollJson(path, timeout) {
+  poll = new AbortController();
+  const timer = setTimeout(() => poll.abort(), timeout);
+  try {
+    const res = await api(path, { signal: poll.signal });
+    if (res.status === 401) return null;
+    if (!res.ok) throw new Error();
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+    poll = null;
+  }
+}
+
 async function eventLoop() {
-  let seq = -1;
   for (;;) {
     try {
-      if (!(await checkState())) { await sleep(2000); continue; }
-      for (;;) {
-        const res = await api(`api/events?since=${seq}`);
-        if (res.status === 401) break;
-        const data = await res.json();
-        seq = data.seq;
-        if (data.events.includes('image')) await checkState();
+      const state = await pollJson('api/state', 6000);
+      if (!state) {
+        setConnected(false);
+        if (!pairingDismissed) showPairing(true);
+        await sleep(2000);
+        continue;
       }
+      showPairing(false);
+      setConnected(true);
+      offerImage(state);
+      // The sequence and image come from one snapshot. An offer made while
+      // the iPad is reconnecting will wake this poll immediately.
+      if (state.seq == null) await sleep(2000); // Older desktop version
+      else await pollJson(`api/events?since=${state.seq}`, 26000);
     } catch {
       setConnected(false);
+      showPairing(false);
       await sleep(2000);
     }
   }
@@ -338,22 +378,26 @@ async function pruneEdits(keep = 40) {
 }
 
 async function submit() {
-  if (!sheet || !page || sheet.busy) return;
+  if (!online || !sheet || !page || sheet.busy || sending) return;
   const btn = $('submit'), label = $('submitLabel');
   btn.disabled = true;
   sending = true;
   label.textContent = 'Sending …';
   try {
+    const sent = sheet, revision = sent.revision, blank = page.id == null;
+    const record = { bg: background, width: page.width, height: page.height, strokes: sent.strokes(), t: Date.now() };
     const blob = await sheet.exportBlob();
-    const res = await api(page.id == null ? 'api/submit?blank=1' : 'api/submit', { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: blob });
+    const res = await api(blank ? 'api/submit?blank=1' : 'api/submit', { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: blob });
     if (!res.ok) throw new Error(await res.text());
-    const record = { bg: background, width: page.width, height: page.height, strokes: sheet.strokes(), t: Date.now() };
     hashBlob(blob).then((key) => idb('readwrite', (s) => s.put(record, key), 'edits')).then(() => pruneEdits());
-    submittedRev = sheet.revision;
-    saveDraft();
+    if (sent === sheet) {
+      submittedRev = revision;
+      saveDraft();
+    }
     label.textContent = 'Sent';
     toast('Sent to the PC. It is on the clipboard.');
   } catch (e) {
+    poll?.abort();
     label.textContent = 'Try again';
     toast(`Sending failed: ${e.message || e}`);
   }
@@ -361,11 +405,20 @@ async function submit() {
 }
 
 // ---------------------------------------------------------------- wiring
+$('offline').addEventListener('click', () => {
+  pairingDismissed = true;
+  showPairing(false);
+});
+$('connect').addEventListener('click', () => {
+  $('menu').hidden = true;
+  pairingDismissed = false;
+  showPairing(true);
+});
 $('pair').addEventListener('submit', async (e) => {
   e.preventDefault();
   $('pairError').textContent = '';
   try {
-    const res = await fetch('api/pair', { method: 'POST', body: $('pairCode').value.replace(/\D/g, ''), cache: 'no-store' });
+    const res = await api('api/pair', { method: 'POST', body: $('pairCode').value.replace(/\D/g, '') });
     if (!res.ok) throw new Error(await res.text());
     token = (await res.json()).token;
     localStorage.setItem('deviceToken', token);
@@ -385,9 +438,12 @@ window.addEventListener('keydown', (e) => {
 new ResizeObserver(() => {
   document.documentElement.style.setProperty('--bar', `${$('toolbar').offsetHeight}px`);
 }).observe($('toolbar'));
-document.addEventListener('visibilitychange', () => { if (document.hidden) flushDraft(); else checkState().catch(() => {}); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) flushDraft(); else poll?.abort(); });
+window.addEventListener('offline', () => { setConnected(false); poll?.abort(); });
+window.addEventListener('online', () => poll?.abort());
 window.addEventListener('pagehide', flushDraft);
 document.addEventListener('gesturestart', (e) => e.preventDefault());
 
 buildToolbar();
+setConnected(false);
 restoreDraft().finally(eventLoop);

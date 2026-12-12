@@ -10,7 +10,11 @@ use std::{
     time::Duration,
 };
 
-use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
+use objc2::{
+    MainThreadMarker,
+    rc::{Retained, autoreleasepool},
+    runtime::ProtocolObject,
+};
 use objc2_app_kit::{NSEvent, NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSScreen};
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventTapLocation};
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSNumber, NSString};
@@ -48,21 +52,31 @@ fn run(sink: EventSink) {
     let (tx, rx) = mpsc::channel();
     sink(Event::Ready(CommandSender::new(move |cmd| tx.send(cmd).is_ok())));
     tracing::info!("clipboard backend ready (macOS)");
-    let pasteboard = NSPasteboard::generalPasteboard();
+    let pasteboard = autoreleasepool(|_| NSPasteboard::generalPasteboard());
     // Whatever is on the clipboard already counts as the latest entry.
     let mut seen = -1;
+    let mut written = None;
     loop {
-        match rx.recv_timeout(POLL) {
+        let command = rx.recv_timeout(POLL);
+        let restore = matches!(command, Ok(Command::Restore { .. }));
+        match command {
             Ok(Command::Set { formats } | Command::Restore { formats }) => {
-                set(&pasteboard, &formats);
-                seen = pasteboard.changeCount();
+                written = autoreleasepool(|_| set(&pasteboard, &formats, restore));
+                if let Some(count) = written {
+                    seen = count;
+                }
             }
             Ok(Command::Paste) => {
+                let Some(count) = written.take() else { continue };
                 let delay =
                     std::env::var("COSMIC_CLIPBOARD_PASTE_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(delay));
-                    paste();
+                    autoreleasepool(|_| {
+                        if NSPasteboard::generalPasteboard().changeCount() == count {
+                            paste();
+                        }
+                    });
                 });
             }
             Ok(Command::LocateCursor) => sink(Event::Cursor(locate())),
@@ -74,8 +88,9 @@ fn run(sink: EventSink) {
             continue;
         }
         seen = count;
-        let formats = read(&pasteboard);
-        if formats.is_empty() {
+        // Unlike AppKit's main loop, this worker has no implicit pool.
+        let formats = autoreleasepool(|_| read(&pasteboard));
+        if formats.is_empty() || pasteboard.changeCount() != count {
             continue;
         }
         let sink = sink.clone();
@@ -98,7 +113,7 @@ fn read(pasteboard: &NSPasteboard) -> Vec<(String, Vec<u8>)> {
         return Vec::new();
     }
     let data = |t: &str| {
-        pasteboard.dataForType(&ns(t)).map(|d| d.to_vec()).filter(|d| !d.is_empty() && d.len() <= MAX_FORMAT_BYTES)
+        pasteboard.dataForType(&ns(t)).filter(|d| !d.is_empty() && d.len() <= MAX_FORMAT_BYTES).map(|d| d.to_vec())
     };
     let mut out = Vec::new();
     if let Some(text) = data(TEXT) {
@@ -122,7 +137,7 @@ fn read(pasteboard: &NSPasteboard) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-fn set(pasteboard: &NSPasteboard, formats: &[(String, Arc<Vec<u8>>)]) {
+fn set(pasteboard: &NSPasteboard, formats: &[(String, Arc<Vec<u8>>)], restore: bool) -> Option<isize> {
     let text = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT"]
         .into_iter()
         .find_map(|m| find(formats, m));
@@ -155,13 +170,18 @@ fn set(pasteboard: &NSPasteboard, formats: &[(String, Arc<Vec<u8>>)]) {
             }
         }
     }
+    if first.types().is_empty() || (restore && pasteboard.types().is_some_and(|types| !types.is_empty())) {
+        return None;
+    }
     first.setData_forType(&NSData::with_bytes(&[1]), &ns(MARKER));
     let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
         items.into_iter().map(ProtocolObject::from_retained).collect();
     pasteboard.clearContents();
     if !pasteboard.writeObjects(&NSArray::from_retained_slice(&objects)) {
         tracing::warn!("cannot write to the pasteboard");
+        return None;
     }
+    Some(pasteboard.changeCount())
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]

@@ -201,7 +201,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam == TIMER_PASTE => {
             // SAFETY: our timer on our window.
             unsafe { KillTimer(hwnd, TIMER_PASTE) };
-            paste();
+            // The user may have copied something else during the focus delay.
+            // SAFETY: querying the owner does not require opening the clipboard.
+            if unsafe { GetClipboardOwner() } == hwnd {
+                paste();
+            }
         }
         WM_TIMER if wparam == TIMER_NOTIFY_DONE => {
             // SAFETY: our timer and notification icon.
@@ -229,12 +233,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 impl State {
     fn on_command(&mut self, cmd: Command) {
+        let restore = matches!(cmd, Command::Restore { .. });
         match cmd {
             Command::Set { formats } | Command::Restore { formats } => {
-                if let Err(err) = self.set(&formats) {
+                self.owned = false;
+                if let Err(err) = self.set(&formats, restore) {
                     tracing::warn!("cannot set the clipboard: {err}");
                 }
             }
+            Command::Paste if !self.owned => {}
             Command::Paste => {
                 let delay =
                     std::env::var("COSMIC_CLIPBOARD_PASTE_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(160);
@@ -300,8 +307,8 @@ impl State {
             if let Some(html) = get(self.html).and_then(|h| html_fragment(&h)) {
                 out.push(("text/html".to_string(), html));
             }
-            if available(CF_HDROP as u32) {
-                let drop = GetClipboardData(CF_HDROP as u32);
+            let drop = GetClipboardData(CF_HDROP as u32);
+            if !drop.is_null() {
                 let count = DragQueryFileW(drop, u32::MAX, null_mut(), 0);
                 let paths = (0..count).map(|i| {
                     let len = DragQueryFileW(drop, i, null_mut(), 0) as usize;
@@ -320,7 +327,7 @@ impl State {
         }
     }
 
-    fn set(&mut self, formats: &Formats) -> Result<(), String> {
+    fn set(&mut self, formats: &Formats, restore: bool) -> Result<(), String> {
         let text = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT"]
             .into_iter()
             .find_map(|m| find(formats, m));
@@ -348,6 +355,9 @@ impl State {
             }
             items.push((CF_DIB as u32, rgba_to_dib(&img.to_rgba8())));
         }
+        if items.is_empty() {
+            return Err("no supported clipboard format".into());
+        }
         items.push((self.marker, vec![1]));
         // SAFETY: clipboard calls between Open/CloseClipboard; ownership of
         // each global moves to the clipboard on success.
@@ -355,23 +365,36 @@ impl State {
             if !open() {
                 return Err("the clipboard is busy".into());
             }
-            EmptyClipboard();
+            // Recheck while the clipboard is locked, not when Cleared was queued.
+            if restore && EnumClipboardFormats(0) != 0 {
+                CloseClipboard();
+                return Ok(());
+            }
+            if EmptyClipboard() == 0 {
+                CloseClipboard();
+                return Err("cannot clear the clipboard".into());
+            }
             for (format, data) in items {
                 let mem = GlobalAlloc(GMEM_MOVEABLE, data.len().max(1));
                 if mem.is_null() {
                     continue;
                 }
                 let ptr = GlobalLock(mem) as *mut u8;
+                if ptr.is_null() {
+                    GlobalFree(mem);
+                    continue;
+                }
                 std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
                 GlobalUnlock(mem);
                 if SetClipboardData(format, mem).is_null() {
                     GlobalFree(mem);
+                } else if format != self.marker && format != self.drop_effect {
+                    self.owned = true;
                 }
             }
             CloseClipboard();
         }
-        self.owned = true;
-        Ok(())
+        if self.owned { Ok(()) } else { Err("no clipboard format could be written".into()) }
     }
 }
 
@@ -396,9 +419,11 @@ unsafe fn get(format: u32) -> Option<Vec<u8>> {
             return None;
         }
         let size = GlobalSize(mem);
+        if size == 0 || size > MAX_FORMAT_BYTES {
+            return None;
+        }
         let ptr = GlobalLock(mem) as *const u8;
-        if ptr.is_null() || size > MAX_FORMAT_BYTES {
-            GlobalUnlock(mem);
+        if ptr.is_null() {
             return None;
         }
         let data = std::slice::from_raw_parts(ptr, size).to_vec();
@@ -667,5 +692,18 @@ mod tests {
     fn cf_html_round_trip() {
         let data = cf_html("<b>Hi</b>");
         assert_eq!(html_fragment(&data).as_deref(), Some(&b"<b>Hi</b>"[..]));
+    }
+
+    #[test]
+    fn cf_html_offsets_count_bytes_with_explicit_markers() {
+        let data = cf_html("<p>\u{e9}<!--StartFragment-->\u{1f34e}<!--EndFragment--></p>");
+        assert_eq!(html_fragment(&data).unwrap(), "\u{1f34e}".as_bytes());
+    }
+
+    #[test]
+    fn dib_round_trip_preserves_row_order_and_channels() {
+        let image = image::RgbaImage::from_raw(1, 2, vec![255, 1, 2, 255, 3, 4, 255, 255]).unwrap();
+        let bmp = dib_to_bmp(&rgba_to_dib(&image)).unwrap();
+        assert_eq!(image::load_from_memory(&bmp).unwrap().to_rgba8(), image);
     }
 }

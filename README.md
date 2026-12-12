@@ -65,12 +65,16 @@ deb/rpm: install the package and start Clipstack from the app menu.
 
 ## Drawing on the iPad
 
-The iPad and the PC need to be on the same network.
+The iPad and the PC need to be on the same network for pairing and transfers.
 
 1. Open the history, open the iPad panel (tablet icon or Ctrl+I) and scan the QR code.
 2. Add the page to the Home Screen and enter the pairing code shown on the PC. This is needed only once.
 3. Click the pen icon on an image in the history (or press Ctrl+E) to send it to the iPad.
 4. Draw, then tap **Send to PC**. The result lands on the clipboard and in the history.
+
+**Offline drawing:** Open the Home Screen app once while the PC is reachable and let it finish loading. When the PC is unavailable, the pad shows **Disconnected**. You can keep drawing or open a blank page. The current draft stays on the iPad. Clipstack reconnects automatically at the same address; tap **Send to PC** when you are ready. To skip pairing, tap **Work offline**. Pair later from **More > Pair with PC**.
+
+Safari only supports a service worker on trusted HTTPS origins. The default HTTP QR address uses Safari's ordinary cache, so reopening offline depends on Safari keeping that page. For reliable offline launches, serve Clipstack at the root of a dedicated HTTPS origin trusted by the iPad (for example, a local reverse proxy to `http://127.0.0.1:8765`). Set `CLIPSTACK_DRAWING_URL=https://pad.example/` when starting Clipstack to use that address in the QR code. This setting does not enable TLS itself. Pair and open the Home Screen app online at the new address before going offline. Clearing website data removes the offline copy and draft.
 
 ## License
 
