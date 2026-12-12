@@ -109,6 +109,7 @@ mod pal {
     pub const BORDER: Color = rgb(0x26, 0x26, 0x26);
     pub const ACCENT: Color = rgb(0x1d, 0x1d, 0x1d);
     pub const ACCENT_STRONG: Color = rgb(0x24, 0x24, 0x24);
+    pub const SELECTED_TILE: Color = rgb(0x38, 0x38, 0x38);
     pub const KBD: Color = rgb(0x26, 0x26, 0x26);
     pub const KBD_TEXT: Color = rgb(0xe5, 0xe5, 0xe5);
     pub const TEXT: Color = rgb(0xf5, 0xf5, 0xf5);
@@ -1039,6 +1040,11 @@ impl App {
         match key {
             Key::Named(Named::Escape) if self.qr_zoom => return self.update(Message::QrZoom(false)),
             Key::Named(Named::Escape) => return self.hide(),
+            Key::Character(c) if modifiers.control() && c.as_str().eq_ignore_ascii_case("i") => {
+                return self.update(Message::ToggleIpadPanel);
+            }
+            // Never delete or paste an entry hidden behind the pairing panel.
+            _ if self.ipad_panel => return Task::none(),
             Key::Named(Named::ArrowDown) => {
                 let len = self.filtered().len();
                 if len > 0 {
@@ -1082,9 +1088,6 @@ impl App {
                 if let Some(id) = selected_id {
                     return self.update(Message::SendToIpad(id));
                 }
-            }
-            Key::Character(c) if modifiers.control() && c.as_str().eq_ignore_ascii_case("i") => {
-                return self.update(Message::ToggleIpadPanel);
             }
             Key::Character(c) if modifiers.control() && c.as_str().eq_ignore_ascii_case("p") => {
                 if let Some(id) = selected_id {
@@ -1482,11 +1485,12 @@ impl App {
     }
 
     fn item<'a>(&'a self, entry: &'a Entry, selected: bool) -> Element<'a, Message> {
+        let tile = |name| icon_tile(name, selected);
         let main: Element<'a, Message> = match entry.kind {
             Kind::Text => {
                 let line: String = entry.preview.split_whitespace().collect::<Vec<_>>().join(" ");
                 row![
-                    icon_tile("text"),
+                    tile("text"),
                     txt(line).size(13).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))).width(Length::Fill),
                 ]
                 .spacing(10)
@@ -1496,7 +1500,7 @@ impl App {
             Kind::Image => {
                 let thumb: Element<'a, Message> = match self.thumbs.get(&entry.id) {
                     Some(handle) => thumb(entry.id, Visual::Raster(handle.clone())),
-                    None => icon_tile("image"),
+                    None => tile("image"),
                 };
                 let size = entry.image_size.map(|(w, h)| format!("{w} × {h}")).unwrap_or_default();
                 row![
@@ -1535,9 +1539,9 @@ impl App {
                 // Images and SVGs show (and enlarge) themselves; the rest gets an icon.
                 let lead = match file_visual(entry) {
                     Some((_, visual)) => thumb(entry.id, visual),
-                    None if paths.len() > 1 => icon_tile("files"),
-                    None if paths.first().is_some_and(|p| std::path::Path::new(p).is_dir()) => icon_tile("folder"),
-                    None => icon_tile("file"),
+                    None if paths.len() > 1 => tile("files"),
+                    None if paths.first().is_some_and(|p| std::path::Path::new(p).is_dir()) => tile("folder"),
+                    None => tile("file"),
                 };
                 row![
                     lead,
@@ -1647,16 +1651,14 @@ fn thumb<'a>(id: u64, visual: Visual) -> Element<'a, Message> {
 }
 
 /// Placeholder as wide as a thumbnail (no preview, no zoom).
-fn icon_tile<'a>(name: &str) -> Element<'a, Message> {
-    container(
-        icon::icon(lucide(name)).size(18).class(theme::Svg::Custom(std::rc::Rc::new(|_| {
-            cosmic::iced::widget::svg::Style { color: Some(pal::ICON) }
-        }))),
-    )
+fn icon_tile<'a>(name: &str, selected: bool) -> Element<'a, Message> {
+    container(icon::icon(lucide(name)).size(18).class(theme::Svg::Custom(std::rc::Rc::new(move |_| {
+        cosmic::iced::widget::svg::Style { color: Some(if selected { pal::TEXT } else { pal::ICON }) }
+    }))))
     .center_x(Length::Fixed(THUMB_W))
     .center_y(Length::Fixed(THUMB_H))
-    .class(theme::Container::custom(|_| cosmic::iced::widget::container::Style {
-        background: Some(Background::Color(pal::ACCENT)),
+    .class(theme::Container::custom(move |_| cosmic::iced::widget::container::Style {
+        background: Some(Background::Color(if selected { pal::SELECTED_TILE } else { pal::ACCENT })),
         border: Border { radius: 4.0.into(), ..Default::default() },
         ..Default::default()
     }))
@@ -1756,13 +1758,19 @@ fn drawing_received(png: &[u8], origin: Origin) -> Option<(Arc<history::Ingested
     std::fs::create_dir_all(&dir).ok()?;
     let stamp = jiff::Zoned::now().strftime("%Y-%m-%d %H-%M-%S").to_string();
     let name = origin_name(origin, true);
-    let mut path = dir.join(format!("{name} {stamp}.png"));
-    let mut n = 2;
-    while path.exists() {
-        path = dir.join(format!("{name} {stamp} ({n}).png"));
-        n += 1;
-    }
-    std::fs::write(&path, png).ok()?;
+    let mut n = 1;
+    let path = loop {
+        let suffix = if n == 1 { String::new() } else { format!(" ({n})") };
+        let path = dir.join(format!("{name} {stamp}{suffix}.png"));
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                std::io::Write::write_all(&mut file, png).ok()?;
+                break path;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(_) => return None,
+        }
+    };
     let mut ingested = history::ingest(vec![("image/png".to_string(), png.to_vec())])?;
     ingested.entry.from_ipad = true;
     ingested.entry.origin = origin;

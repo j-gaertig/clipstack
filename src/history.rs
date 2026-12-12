@@ -10,6 +10,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 use crate::clipboard::Formats;
 
@@ -126,18 +127,18 @@ pub fn ingest(formats: Vec<(String, Vec<u8>)>) -> Option<Ingested> {
 
     let mut thumb = None;
     let mut image_size = None;
-    let (kind, preview, hash_data) = if let Some(uris) = uris {
+    let (kind, preview) = if let Some(uris) = uris {
         let paths: Vec<String> = uris
             .lines()
             .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
             .map(|l| uri_to_path(l.trim()))
             .collect();
-        (Kind::Files, truncate(&paths.join("\n")), uris.into_bytes())
-    } else if let Some(index) = image_index {
-        let (mime, data) = formats[index].clone();
-        let decoded = image::load_from_memory(&data).ok()?;
+        (Kind::Files, truncate(&paths.join("\n")))
+    } else if let Some(index) = image_index
+        && let Ok(decoded) = image::load_from_memory(&formats[index].1)
+    {
         image_size = Some((decoded.width(), decoded.height()));
-        if mime != "image/png" && get(&formats, "image/png").is_none() {
+        if formats[index].0 != "image/png" && !formats.iter().any(|(m, _)| m == "image/png") {
             let mut png = Vec::new();
             if decoded.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).is_ok() {
                 formats.insert(index, ("image/png".to_string(), png));
@@ -145,10 +146,11 @@ pub fn ingest(formats: Vec<(String, Vec<u8>)>) -> Option<Ingested> {
         }
         let small = decoded.thumbnail(THUMB_MAX_W, THUMB_MAX_H).to_rgba8();
         thumb = Some(Thumb { width: small.width(), height: small.height(), rgba: small.into_raw() });
-        (Kind::Image, String::new(), data)
+        (Kind::Image, String::new())
     } else {
         let text = text?;
-        (Kind::Text, truncate(&text), text.into_bytes())
+        formats.retain(|(m, _)| !m.starts_with("image/"));
+        (Kind::Text, truncate(&text))
     };
 
     // Image entries only need image formats and an optional HTML fallback.
@@ -156,7 +158,7 @@ pub fn ingest(formats: Vec<(String, Vec<u8>)>) -> Option<Ingested> {
         formats.retain(|(m, _)| m.starts_with("image/") || m == "text/html");
     }
 
-    let id = xxhash_rust::xxh3::xxh3_64(&hash_data) ^ kind as u64;
+    let id = entry_id(kind, &formats);
     let dir = item_dir(id);
     if !dir.join("done").exists() {
         let _ = fs::remove_dir_all(&dir);
@@ -186,6 +188,24 @@ pub fn ingest(formats: Vec<(String, Vec<u8>)>) -> Option<Ingested> {
         },
         thumb,
     })
+}
+
+fn entry_id(kind: Kind, formats: &[(String, Vec<u8>)]) -> u64 {
+    // A completed directory is immutable and indexed by format position.
+    // Equal plain text with different HTML must not reuse the same payloads.
+    let hash = if let [(_, data)] = formats {
+        xxh3_64(data)
+    } else {
+        let mut hash = Xxh3::new();
+        for (mime, data) in formats {
+            hash.update(&(mime.len() as u64).to_le_bytes());
+            hash.update(mime.as_bytes());
+            hash.update(&(data.len() as u64).to_le_bytes());
+            hash.update(data);
+        }
+        hash.digest()
+    };
+    hash ^ kind as u64
 }
 
 fn truncate(text: &str) -> String {
@@ -333,4 +353,20 @@ impl History {
 
 fn remove_data(id: u64) {
     let _ = fs::remove_dir_all(item_dir(id));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rich_copies_cannot_alias_a_different_set_of_stored_formats() {
+        let text = (TEXT_MIME.to_string(), b"Hello".to_vec());
+        let plain = entry_id(Kind::Text, std::slice::from_ref(&text));
+        let bold = entry_id(Kind::Text, &[text.clone(), ("text/html".into(), b"<b>Hello</b>".to_vec())]);
+        let italic = entry_id(Kind::Text, &[text, ("text/html".into(), b"<i>Hello</i>".to_vec())]);
+        assert_eq!(plain, xxh3_64(b"Hello") ^ Kind::Text as u64);
+        assert_ne!(plain, bold);
+        assert_ne!(bold, italic);
+    }
 }
