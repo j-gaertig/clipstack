@@ -1,6 +1,6 @@
 [package]
 name = "cosmic-clipboard"
-version = "0.0.4"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Super+V clipboard history for Linux, Windows and macOS, with iPad drawing"
@@ -37,6 +37,10 @@ features = ["wayland", "x11", "single-instance", "dbus-config"]
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", features = ["xfixes", "xtest", "randr"] }
 ashpd = { version = "0.12", default-features = false, features = ["tokio"] }
+
+[target.'cfg(target_os = "windows")'.dependencies.windows]
+version = "0.62"
+features = ["Win32_System_Com", "Win32_System_Ole", "Win32_UI_Accessibility"]
 
 [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
 version = "0.61"

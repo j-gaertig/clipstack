@@ -58,7 +58,7 @@ deb/rpm: install the package and start Clipstack from the app menu.
 - **GNOME**: Super+V is set up in the GNOME keyboard settings (it replaces GNOME's own Super+V for the notification list, which stays on Super+M). GNOME has no clipboard protocol for Wayland apps, so Clipstack runs through XWayland; the first paste asks once for permission to type (remote desktop portal).
 - **KDE Plasma, Hyprland and other Wayland desktops**: the shortcut is requested through the desktop's global shortcuts dialog on first start; KDE asks once for permission to type when pasting. If your desktop has no such dialog (e.g. Sway), bind `cosmic-clipboard` to Super+V yourself.
 - **X11 desktops** (Xfce, MATE, Cinnamon, i3, …): Clipstack grabs Super+V itself.
-- **Windows**: Clipstack takes over Win+V from the built-in clipboard history while it runs. Windows Firewall asks once about the iPad drawing server.
+- **Windows**: Clipstack takes over Win+V while it runs. It opens at the text cursor when the app reports its position through Windows or UI Automation, otherwise at the pointer. It keeps rich text (HTML and RTF) and transparency in PNGs. It uses Ctrl+Shift+V in Windows Terminal and Shift+Insert in the classic console. If another window takes focus, Clipstack leaves the selection on the clipboard instead of typing into that window. Paste manually in apps running as administrator or using custom shortcuts. Windows Firewall may ask about the iPad drawing server.
 - **macOS**: pasting needs the Accessibility permission (System Settings → Privacy & Security → Accessibility); macOS asks on the first paste. The app isn't notarized: open it the first time with right click → Open.
 
 </details>

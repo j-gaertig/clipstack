@@ -207,6 +207,26 @@ fn place(placement: Placement, offset: Vector, size: Size) -> (f32, f32, f32, f3
     (clamp_x(clamp_x(x) + offset.x), clamp_y(clamp_y(y) + offset.y), card_w, card_h)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PopupBounds {
+    origin: (i32, i32),
+    size: Size,
+    scale: f32,
+}
+
+fn popup_bounds(cursor: CursorPos) -> Option<PopupBounds> {
+    let screen = cursor.screen?;
+    let scale = screen.scale.max(0.25);
+    // Scale distances from this monitor's work area, not desktop coordinates.
+    let area = Size::new(screen.width / scale, screen.height / scale);
+    let at = Point::new((cursor.x - screen.x) / scale, (cursor.y - screen.y) / scale);
+    let above = cursor.above.map(|y| (y - screen.y) / scale);
+    let (x, y, w, h) = place(Placement::At(at, above), Vector::ZERO, area);
+    let px = (screen.x + x * scale).round() as i32;
+    let py = (screen.y + y * scale).round() as i32;
+    Some(PopupBounds { origin: (px, py), size: Size::new(w, h), scale })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Flags {
     pub background: bool,
@@ -306,8 +326,7 @@ pub struct App {
     cursor: Point,
     offset: Vector,
     drag: Option<(Point, Vector)>,
-    /// Where the popup window goes, in physical screen coordinates.
-    popup_at: Option<(i32, i32)>,
+    popup: Option<PopupBounds>,
     /// The popup has keyboard focus, and had it since it opened.
     popup_focus: (bool, bool),
 }
@@ -387,7 +406,7 @@ impl Application for App {
             cursor: Point::ORIGIN,
             offset: Vector::ZERO,
             drag: None,
-            popup_at: None,
+            popup: None,
             popup_focus: (false, false),
         };
         popup::init();
@@ -455,7 +474,7 @@ impl Application for App {
             }
             Message::Opened => return self.focus_search(),
             Message::PopupOpened(id) => {
-                let at = self.popup_at;
+                let at = self.popup.map(|bounds| bounds.origin);
                 tracing::debug!("popup opened at {at:?}");
                 return Task::batch([
                     window::run(id, move |w| popup::show(w, at)).discard(),
@@ -819,20 +838,11 @@ impl App {
     /// The popup window: card sized, next to the pointer (or caret), flipped
     /// like a context menu where it wouldn't fit on the monitor.
     fn popup_settings(&mut self, cursor: Option<CursorPos>) -> window::Settings {
-        let size = Size::new(CARD_W, CARD_H);
-        let spot = cursor.and_then(|c| c.screen.map(|s| (c, s)));
-        self.popup_at = None;
-        let position = match spot {
-            Some((c, s)) => {
-                // Placement works in logical pixels relative to the monitor.
-                let k = s.scale.max(0.25);
-                let area = Size::new(s.width / k, s.height / k);
-                let at = Point::new((c.x - s.x) / k, (c.y - s.y) / k);
-                let above = c.above.map(|a| (a - s.y) / k);
-                let (x, y, _, _) = place(Placement::At(at, above), Vector::ZERO, area);
-                let (px, py) = (s.x + x * k, s.y + y * k);
-                self.popup_at = Some((px.round() as i32, py.round() as i32));
-                window::Position::Specific(Point::new(px / k, py / k))
+        self.popup = cursor.and_then(popup_bounds);
+        let size = self.card_size();
+        let position = match self.popup {
+            Some(PopupBounds { origin: (x, y), scale, .. }) => {
+                window::Position::Specific(Point::new(x as f32 / scale, y as f32 / scale))
             }
             None => window::Position::Centered,
         };
@@ -1110,6 +1120,10 @@ impl App {
         }
     }
 
+    fn card_size(&self) -> Size {
+        self.popup.map_or(Size::new(CARD_W, CARD_H), |bounds| bounds.size)
+    }
+
     fn scroll_to_selected(&self) -> Task<Action<Message>> {
         let entries = self.filtered();
         if self.selected >= entries.len() {
@@ -1119,7 +1133,7 @@ impl App {
         let top: f32 =
             8.0 + (0..self.selected).map(|i| label(i) + ROW_H + ITEM_SPACING).sum::<f32>() + label(self.selected);
         let bottom = top + ROW_H;
-        let viewport = CARD_H - CHROME_H;
+        let viewport = (self.card_size().height - CHROME_H).max(1.0);
         let target = if top < self.scroll_y {
             top
         } else if bottom > self.scroll_y + viewport {
@@ -1245,7 +1259,8 @@ impl App {
                     let k = (bw / w).min(bh / h).min(up);
                     (w * k, h * k)
                 };
-                let (tw, th) = fit(CARD_W - 20.0, CARD_H - 36.0 - 20.0, 2.0);
+                let size = self.card_size();
+                let (tw, th) = fit((size.width - 20.0).max(1.0), (size.height - 56.0).max(1.0), 2.0);
                 let (sw, sh) = fit(THUMB_W, THUMB_H, f32::INFINITY);
                 let lerp = |a: f32, b: f32| a + (b - a) * v;
                 let (pw, ph) = (Length::Fixed(lerp(sw, tw)), Length::Fixed(lerp(sh, th)));
@@ -1976,4 +1991,30 @@ fn ago(created: u64) -> String {
 
 pub fn settings() -> app::Settings {
     app::Settings::default().no_main_window(true).exit_on_close(false).transparent(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clipboard::Screen;
+
+    #[test]
+    fn popup_uses_the_target_monitors_scale_and_physical_origin() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let screen = Screen { x: -2560.0, y: -240.0, width: 2560.0, height: 1400.0, scale };
+            let cursor = CursorPos { output: None, x: -50.0, y: 1100.0, above: Some(1050.0), screen: Some(screen) };
+            let bounds = popup_bounds(cursor).unwrap();
+            assert_eq!(bounds.origin, ((-50.0 - CARD_W * scale) as i32, (1050.0 - CARD_H * scale) as i32));
+            assert_eq!(bounds.size, Size::new(CARD_W, CARD_H));
+        }
+    }
+
+    #[test]
+    fn high_dpi_popup_keeps_the_footer_above_the_taskbar() {
+        let screen = Screen { x: 1920.0, y: 40.0, width: 1280.0, height: 720.0, scale: 2.0 };
+        let cursor = CursorPos { output: None, x: 3199.0, y: 759.0, above: None, screen: Some(screen) };
+        let bounds = popup_bounds(cursor).unwrap();
+        assert_eq!(bounds.origin.1, 60);
+        assert_eq!(bounds.size.height, 340.0);
+    }
 }

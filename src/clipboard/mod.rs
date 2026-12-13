@@ -21,7 +21,7 @@ mod wayland;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
-pub use windows::notify;
+pub use windows::{notify, restore_focus};
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -86,7 +86,7 @@ pub struct Screen {
     pub y: f32,
     pub width: f32,
     pub height: f32,
-    /// Logical pixels per screen coordinate unit.
+    /// Screen coordinate units per logical pixel.
     pub scale: f32,
 }
 

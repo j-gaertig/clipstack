@@ -65,8 +65,10 @@ mod x11 {
     }
 }
 
-/// Called after the popup was closed.
+/// Called just before closing the popup.
 pub fn hidden() {
+    #[cfg(target_os = "windows")]
+    crate::clipboard::restore_focus();
     #[cfg(target_os = "macos")]
     macos::hidden();
 }

@@ -1,23 +1,28 @@
 //! Windows side: a message-only window listens for `WM_CLIPBOARDUPDATE`,
-//! reads and writes the native clipboard formats (Unicode text, HTML Format,
-//! file drops, PNG/DIB images), types Ctrl+V with `SendInput` and provides
+//! reads and writes the native clipboard formats (Unicode text, HTML, RTF,
+//! file drops, PNG/DIB images), types paste with `SendInput` and provides
 //! Win+V (`RegisterHotKey`, or a keyboard hook since Explorer owns Win+V).
 
+mod caret;
+
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     io::Cursor,
     ptr::{null, null_mut},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicPtr, AtomicUsize, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+    Graphics::Gdi::{
+        BI_BITFIELDS, ClientToScreen, GetMonitorInfoW, LCS_GM_IMAGES, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MonitorFromPoint,
+    },
     System::{
         DataExchange::{
             AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
@@ -26,23 +31,25 @@ use windows_sys::Win32::{
         LibraryLoader::GetModuleHandleW,
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
         Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY},
+        Threading::GetCurrentThreadId,
     },
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_NOREPEAT, MOD_WIN,
-            RegisterHotKey, SendInput, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+            GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+            MOD_NOREPEAT, MOD_WIN, RegisterHotKey, SendInput, VK_CONTROL, VK_INSERT, VK_LWIN, VK_MENU, VK_RWIN,
+            VK_SHIFT,
         },
         Shell::{
             DROPFILES, DragQueryFileW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
             Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GUITHREADINFO, GetCursorPos,
-            GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE,
-            IDI_APPLICATION, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, LoadIconW, MSG, PostMessageW, RegisterClassW,
-            SetTimer, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WM_APP, WM_CLIPBOARDUPDATE, WM_HOTKEY,
-            WM_KEYDOWN, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
+            CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GUITHREADINFO, GetClassNameW,
+            GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
+            HWND_MESSAGE, IDI_APPLICATION, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, LoadIconW, MSG, PostMessageW,
+            RegisterClassW, SetForegroundWindow, SetTimer, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WM_APP,
+            WM_CLIPBOARDUPDATE, WM_HOTKEY, WM_KEYDOWN, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
         },
     },
 };
@@ -67,13 +74,17 @@ const VK_V: u16 = b'V' as u16;
 const VK_DUMMY: u16 = 0xE8;
 
 static HWND_SELF: AtomicUsize = AtomicUsize::new(0);
+static TARGET: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
 static SINK: OnceLock<EventSink> = OnceLock::new();
 
 struct State {
     rx: mpsc::Receiver<Command>,
     sink: EventSink,
+    caret: caret::Probe,
     owned: bool,
+    paste_deadline: Option<Instant>,
     html: u32,
+    rtf: u32,
     png: u32,
     drop_effect: u32,
     marker: u32,
@@ -92,6 +103,18 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn hwnd() -> HWND {
     HWND_SELF.load(Ordering::Relaxed) as HWND
+}
+
+/// Closing a topmost window can activate a different app in the Z order.
+/// Only hand focus back if our UI thread still owns the foreground window.
+pub fn restore_focus() {
+    let target = TARGET.load(Ordering::Relaxed);
+    // SAFETY: Windows validates both handles. Never attach to another input queue.
+    unsafe {
+        if !target.is_null() && GetWindowThreadProcessId(GetForegroundWindow(), null_mut()) == GetCurrentThreadId() {
+            SetForegroundWindow(target);
+        }
+    }
 }
 
 pub fn spawn(sink: EventSink) {
@@ -139,8 +162,11 @@ fn run(sink: EventSink) -> Result<(), String> {
         *s = Some(State {
             rx,
             sink: sink.clone(),
+            caret: caret::Probe::start(),
             owned: false,
+            paste_deadline: None,
             html: register("HTML Format"),
+            rtf: register("Rich Text Format"),
             png: register("PNG"),
             drop_effect: register("Preferred DropEffect"),
             marker: register(MARKER_MIME),
@@ -157,7 +183,11 @@ fn run(sink: EventSink) -> Result<(), String> {
     })));
     tracing::info!("clipboard backend ready (Windows)");
     with_state(State::on_update);
+    message_loop();
+    Ok(())
+}
 
+fn message_loop() {
     let mut msg = MSG::default();
     // SAFETY: standard message loop.
     unsafe {
@@ -166,7 +196,6 @@ fn run(sink: EventSink) -> Result<(), String> {
             DispatchMessageW(&msg);
         }
     }
-    Ok(())
 }
 
 fn with_state(f: impl FnOnce(&mut State)) {
@@ -198,15 +227,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 sink(Event::Toggle);
             }
         }
-        WM_TIMER if wparam == TIMER_PASTE => {
-            // SAFETY: our timer on our window.
-            unsafe { KillTimer(hwnd, TIMER_PASTE) };
-            // The user may have copied something else during the focus delay.
-            // SAFETY: querying the owner does not require opening the clipboard.
-            if unsafe { GetClipboardOwner() } == hwnd {
-                paste();
-            }
-        }
+        WM_TIMER if wparam == TIMER_PASTE => with_state(State::try_paste),
         WM_TIMER if wparam == TIMER_NOTIFY_DONE => {
             // SAFETY: our timer and notification icon.
             unsafe {
@@ -233,6 +254,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 impl State {
     fn on_command(&mut self, cmd: Command) {
+        // A new selection (including a copy without paste) supersedes a pending paste.
+        if self.paste_deadline.take().is_some() {
+            // SAFETY: our timer on our window.
+            unsafe { KillTimer(hwnd(), TIMER_PASTE) };
+        }
         let restore = matches!(cmd, Command::Restore { .. });
         match cmd {
             Command::Set { formats } | Command::Restore { formats } => {
@@ -241,14 +267,42 @@ impl State {
                     tracing::warn!("cannot set the clipboard: {err}");
                 }
             }
-            Command::Paste if !self.owned => {}
+            Command::Paste if !self.owned || TARGET.load(Ordering::Relaxed).is_null() => {}
             Command::Paste => {
                 let delay =
                     std::env::var("COSMIC_CLIPBOARD_PASTE_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(160);
+                self.paste_deadline = Some(Instant::now() + Duration::from_millis(u64::from(delay) + 500));
                 // SAFETY: timer on our own window.
                 unsafe { SetTimer(hwnd(), TIMER_PASTE, delay, None) };
             }
-            Command::LocateCursor => (self.sink)(Event::Cursor(locate())),
+            Command::LocateCursor => {
+                // SAFETY: remember the foreground window before the popup takes focus.
+                let target = unsafe { GetForegroundWindow() };
+                TARGET.store(target, Ordering::Relaxed);
+                (self.sink)(Event::Cursor(locate(target, &self.caret)));
+            }
+        }
+    }
+
+    fn try_paste(&mut self) {
+        // SAFETY: our timer and plain queries; neither requires opening the clipboard.
+        unsafe {
+            KillTimer(hwnd(), TIMER_PASTE);
+            let Some(deadline) = self.paste_deadline.take() else { return };
+            if !self.owned || GetClipboardOwner() != hwnd() || Instant::now() > deadline {
+                return;
+            }
+            // Closing the popup and releasing Win+V can take longer than the delay.
+            // Never send Ctrl+V to another application that gained focus meanwhile.
+            let target = TARGET.load(Ordering::Relaxed);
+            if GetForegroundWindow() == target
+                && ![VK_LWIN, VK_RWIN, VK_MENU, VK_SHIFT, VK_CONTROL].into_iter().any(pressed)
+            {
+                paste(target);
+            } else {
+                self.paste_deadline = Some(deadline);
+                SetTimer(hwnd(), TIMER_PASTE, 25, None);
+            }
         }
     }
 
@@ -292,7 +346,7 @@ impl State {
             if available(self.marker) || self.exclude.iter().any(|f| available(*f)) {
                 return None;
             }
-            if available(self.can_include) && get(self.can_include).is_some_and(|d| d.iter().all(|b| *b == 0)) {
+            if available(self.can_include) && !get(self.can_include).is_some_and(|d| can_record(&d)) {
                 return None;
             }
             let mut out = Vec::new();
@@ -318,9 +372,15 @@ impl State {
                 });
                 out.extend(uri_list(paths).map(|l| ("text/uri-list".to_string(), l)));
             }
-            if let Some(png) = get(self.png) {
+            // Office can also offer a bitmap of the selected cells or text.
+            // Keep the editable selection instead of classifying it as a picture.
+            if out.iter().any(|(m, d)| m.starts_with("text/plain") && !d.is_empty())
+                && let Some(rtf) = get(self.rtf)
+            {
+                out.push(("text/rtf".to_string(), rtf));
+            } else if let Some(png) = get(self.png) {
                 out.push(("image/png".to_string(), png));
-            } else if let Some(bmp) = get(CF_DIBV5 as u32).or_else(|| get(CF_DIB as u32)).and_then(|d| dib_to_bmp(&d)) {
+            } else if let Some(bmp) = [CF_DIBV5, CF_DIB].into_iter().find_map(|f| dib_to_bmp(&get(f as u32)?)) {
                 out.push(("image/bmp".to_string(), bmp));
             }
             Some(out)
@@ -332,12 +392,12 @@ impl State {
             .into_iter()
             .find_map(|m| find(formats, m));
         let mut items: Vec<(u32, Vec<u8>)> = Vec::new();
-        if let Some(text) = text {
-            let units: Vec<u16> = String::from_utf8_lossy(text).encode_utf16().chain([0]).collect();
-            items.push((CF_UNICODETEXT as u32, units.iter().flat_map(|u| u.to_le_bytes()).collect()));
-        }
+        // Consumers enumerating formats should see rich data before plain text.
         if let Some(html) = find(formats, "text/html") {
             items.push((self.html, cf_html(&String::from_utf8_lossy(html))));
+        }
+        if let Some(rtf) = find(formats, "text/rtf") {
+            items.push((self.rtf, rtf.to_vec()));
         }
         if let Some(uris) = find(formats, "text/uri-list") {
             let paths = uri_paths(uris);
@@ -349,11 +409,23 @@ impl State {
         if let Some((_, data)) = formats.iter().find(|(m, _)| m.starts_with("image/"))
             && let Ok(img) = image::load_from_memory(data)
         {
-            let mut png = Vec::new();
-            if img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).is_ok() {
-                items.push((self.png, png));
+            if matches!(image::guess_format(data), Ok(image::ImageFormat::Png)) {
+                items.push((self.png, data.as_ref().clone()));
+            } else {
+                let mut png = Vec::new();
+                if img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).is_ok() {
+                    items.push((self.png, png));
+                }
             }
-            items.push((CF_DIB as u32, rgba_to_dib(&img.to_rgba8())));
+            let rgba = img.into_rgba8();
+            let alpha = rgba.pixels().any(|p| p[3] != 255);
+            let format = if alpha { CF_DIBV5 } else { CF_DIB };
+            items.push((format as u32, rgba_to_dib(&rgba, alpha)));
+        }
+        if let Some(text) = text {
+            let units = String::from_utf8_lossy(text);
+            let bytes = units.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+            items.push((CF_UNICODETEXT as u32, bytes));
         }
         if items.is_empty() {
             return Err("no supported clipboard format".into());
@@ -432,6 +504,12 @@ unsafe fn get(format: u32) -> Option<Vec<u8>> {
     }
 }
 
+/// CanIncludeInClipboardHistory is a DWORD, not the entire (possibly padded)
+/// global allocation. An unreadable opt-out must not expose private content.
+fn can_record(data: &[u8]) -> bool {
+    data.starts_with(&1u32.to_le_bytes())
+}
+
 /// The fragment of a CF_HTML ("HTML Format") payload.
 fn html_fragment(data: &[u8]) -> Option<Vec<u8>> {
     let header = String::from_utf8_lossy(&data[..data.len().min(512)]);
@@ -488,6 +566,9 @@ fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
     let colors = if bits <= 8 && used == 0 { 1usize << bits } else { used };
     let palette = colors * 4;
     let offset = 14 + header + masks + palette;
+    if header < 40 || offset >= 14 + dib.len() {
+        return None;
+    }
     let mut out = Vec::with_capacity(14 + dib.len());
     out.extend(b"BM");
     out.extend(((14 + dib.len()) as u32).to_le_bytes());
@@ -497,18 +578,29 @@ fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A packed 32-bit bottom-up DIB for apps that don't read PNG.
-fn rgba_to_dib(img: &image::RgbaImage) -> Vec<u8> {
+/// BI_RGB ignores the fourth byte. Use explicit V5 masks for transparent
+/// pictures; Windows also synthesizes CF_DIB for older consumers.
+fn rgba_to_dib(img: &image::RgbaImage, alpha: bool) -> Vec<u8> {
     let (w, h) = img.dimensions();
-    let mut out = Vec::with_capacity(40 + (w * h * 4) as usize);
-    out.extend(40u32.to_le_bytes());
+    let header = if alpha { 124u32 } else { 40u32 };
+    let mut out = Vec::with_capacity(header as usize + img.as_raw().len());
+    out.extend(header.to_le_bytes());
     out.extend((w as i32).to_le_bytes());
     out.extend((h as i32).to_le_bytes());
     out.extend(1u16.to_le_bytes());
     out.extend(32u16.to_le_bytes());
-    out.extend(0u32.to_le_bytes()); // BI_RGB
+    out.extend(if alpha { BI_BITFIELDS } else { 0 }.to_le_bytes());
     out.extend((w * h * 4).to_le_bytes());
     out.extend([0u8; 16]);
+    if alpha {
+        for mask in [0x00ff0000u32, 0x0000ff00, 0x000000ff, 0xff000000] {
+            out.extend(mask.to_le_bytes());
+        }
+        out.extend(0x73524742u32.to_le_bytes()); // LCS_sRGB
+        out.resize(108, 0);
+        out.extend(LCS_GM_IMAGES.to_le_bytes());
+        out.resize(header as usize, 0);
+    }
     for row in img.rows().rev() {
         for p in row {
             out.extend([p[2], p[1], p[0], p[3]]);
@@ -518,17 +610,13 @@ fn rgba_to_dib(img: &image::RgbaImage) -> Vec<u8> {
 }
 
 fn key(vk: u16, up: bool) -> INPUT {
+    let mut flags = if up { KEYEVENTF_KEYUP } else { 0 };
+    if vk == VK_INSERT {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
     INPUT {
         r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
     }
 }
 
@@ -537,48 +625,86 @@ fn send(keys: &[INPUT]) {
     unsafe { SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) };
 }
 
-fn paste() {
-    send(&[key(VK_CONTROL, false), key(VK_V, false), key(VK_V, true), key(VK_CONTROL, true)]);
+fn window_class(target: HWND) -> String {
+    let mut class = [0u16; 128];
+    // SAFETY: GetClassNameW writes at most the provided buffer length.
+    let len = unsafe { GetClassNameW(target, class.as_mut_ptr(), class.len() as i32) };
+    String::from_utf16_lossy(&class[..len as usize])
+}
+
+fn paste(target: HWND) {
+    let keys = paste_keys(&window_class(target));
+    // SAFETY: plain foreground query, immediately before sending the chord.
+    if unsafe { GetForegroundWindow() } == target {
+        send(&keys);
+    }
+}
+
+fn paste_keys(class: &str) -> Vec<INPUT> {
+    // CMD and PowerShell can both be hosted by Terminal or classic conhost.
+    // The host, not the shell or its window title, handles the shortcut.
+    let chord: &[u16] = match class {
+        "CASCADIA_HOSTING_WINDOW_CLASS" => &[VK_CONTROL, VK_SHIFT, VK_V],
+        "ConsoleWindowClass" | "mintty" | "PuTTY" => &[VK_SHIFT, VK_INSERT],
+        _ => &[VK_CONTROL, VK_V],
+    };
+    let down = chord.iter().map(|&vk| key(vk, false));
+    let up = chord.iter().rev().map(|&vk| key(vk, true));
+    down.chain(up).collect()
 }
 
 fn rect(r: &RECT) -> (f32, f32, f32, f32) {
     (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32)
 }
 
-/// The text caret of the focused window (if it uses the system caret),
-/// else the mouse pointer; with the work area of that monitor.
-fn locate() -> Option<CursorPos> {
+/// Prefer a native caret, then UI Automation, then the pointer. An editor
+/// can leave a hidden one-pixel caret at the origin for IME compatibility.
+fn locate(target: HWND, probe: &caret::Probe) -> Option<CursorPos> {
     // SAFETY: plain queries with properly sized out structs.
     unsafe {
         let mut gui = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-        let thread = GetWindowThreadProcessId(GetForegroundWindow(), null_mut());
-        let caret = (GetGUIThreadInfo(thread, &mut gui) != 0
-            && !gui.hwndCaret.is_null()
-            && gui.rcCaret.bottom > gui.rcCaret.top)
+        let thread = GetWindowThreadProcessId(target, null_mut());
+        let mut window = RECT::default();
+        let valid_window = GetWindowRect(target, &mut window) != 0;
+        let visible = |r: &RECT| {
+            valid_window
+                && r.bottom.saturating_sub(r.top) > 1
+                && (window.left..window.right).contains(&r.left)
+                && r.top < window.bottom
+                && r.bottom > window.top
+        };
+        let caret = (GetGUIThreadInfo(thread, &mut gui) != 0 && !gui.hwndCaret.is_null())
             .then(|| {
                 let mut top = POINT { x: gui.rcCaret.left, y: gui.rcCaret.top };
                 let mut bottom = POINT { x: gui.rcCaret.left, y: gui.rcCaret.bottom };
-                ClientToScreen(gui.hwndCaret, &mut top);
-                ClientToScreen(gui.hwndCaret, &mut bottom);
-                (top, bottom)
-            });
+                (ClientToScreen(gui.hwndCaret, &mut top) != 0 && ClientToScreen(gui.hwndCaret, &mut bottom) != 0)
+                    .then_some(RECT { left: top.x, top: top.y, right: bottom.x, bottom: bottom.y })
+            })
+            .flatten()
+            .filter(visible)
+            .or_else(|| probe.locate(window_class(target).starts_with("Chrome_WidgetWin_")).filter(visible))
+            .filter(|_| GetForegroundWindow() == target);
         let mut pointer = POINT::default();
-        GetCursorPos(&mut pointer);
-        let anchor = caret.map_or(pointer, |(_, bottom)| bottom);
+        if GetCursorPos(&mut pointer) == 0 && caret.is_none() {
+            return None;
+        }
+        let anchor = caret.map_or(pointer, |r| POINT { x: r.left, y: r.top });
         let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        GetMonitorInfoW(monitor, &mut info);
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
         let (mut dpi_x, mut dpi_y) = (96, 96);
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
         let scale = dpi_x.max(48) as f32 / 96.0;
         let (x, y, width, height) = rect(&info.rcWork);
         let screen = Some(Screen { x, y, width, height, scale });
         Some(match caret {
-            Some((top, bottom)) => CursorPos {
+            Some(r) => CursorPos {
                 output: None,
-                x: bottom.x as f32,
-                y: bottom.y as f32 + 4.0 * scale,
-                above: Some(top.y as f32 - 16.0 * scale),
+                x: r.left as f32,
+                y: r.bottom as f32 + 4.0 * scale,
+                above: Some(r.top as f32 - 16.0 * scale),
                 screen,
             },
             None => CursorPos { output: None, x: pointer.x as f32, y: pointer.y as f32, above: None, screen },
@@ -586,20 +712,56 @@ fn locate() -> Option<CursorPos> {
     }
 }
 
-static V_SWALLOWED: AtomicBool = AtomicBool::new(false);
-static WIN_COMBO: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static V_SWALLOWED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HotkeyAction {
+    Pass,
+    Suppress,
+    Toggle,
+}
+
+fn win_v(swallowed: &Cell<bool>, vk: u16, down: bool, pressed: impl Fn(u16) -> bool) -> HotkeyAction {
+    match vk {
+        // When focus changes we may see neither key-up. A fresh Win-down
+        // starts a new chord, not another repeat of the last Win+V.
+        VK_LWIN | VK_RWIN => swallowed.set(false),
+        VK_V if !down && swallowed.replace(false) => return HotkeyAction::Suppress,
+        VK_V if down && (pressed(VK_LWIN) || pressed(VK_RWIN)) => {
+            if swallowed.get() {
+                return HotkeyAction::Suppress;
+            }
+            if !pressed(VK_CONTROL) && !pressed(VK_MENU) && !pressed(VK_SHIFT) {
+                swallowed.set(true);
+                return HotkeyAction::Toggle;
+            }
+        }
+        _ => {}
+    }
+    HotkeyAction::Pass
+}
 
 /// Win+V: a hotkey if Explorer doesn't own it (clipboard history off),
 /// else a low-level keyboard hook that takes the keys first.
 fn register_hotkey(hwnd: HWND) {
-    // SAFETY: our own window; the hook runs on this thread's message loop.
-    unsafe {
-        if RegisterHotKey(hwnd, 1, MOD_WIN | MOD_NOREPEAT, VK_V as u32) != 0 {
+    // SAFETY: our own window.
+    if unsafe { RegisterHotKey(hwnd, 1, MOD_WIN | MOD_NOREPEAT, VK_V as u32) } != 0 {
+        return;
+    }
+    // Windows silently removes a slow low-level hook. Never share its message
+    // loop with clipboard owners rendering data on demand or PNG conversion.
+    if let Err(err) = std::thread::Builder::new().name("windows-hotkey".into()).spawn(|| {
+        // SAFETY: the hook lives on this thread for the lifetime of the process.
+        let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), GetModuleHandleW(null()), 0) };
+        if hook.is_null() {
+            tracing::warn!("cannot register Win+V: {}", std::io::Error::last_os_error());
             return;
         }
-        if SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), GetModuleHandleW(null()), 0).is_null() {
-            tracing::warn!("cannot register Win+V");
-        }
+        message_loop();
+    }) {
+        tracing::warn!("cannot start Win+V listener: {err}");
     }
 }
 
@@ -615,22 +777,16 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let vk = info.vkCode as u16;
         if info.flags & LLKHF_INJECTED == 0 {
-            if vk == VK_V {
-                let win = pressed(VK_LWIN) || pressed(VK_RWIN);
-                if down && win && !pressed(VK_CONTROL) && !pressed(VK_MENU) && !pressed(VK_SHIFT) {
-                    if !V_SWALLOWED.swap(true, Ordering::Relaxed) {
-                        // SAFETY: posting to our own window.
-                        unsafe { PostMessageW(hwnd(), WM_TOGGLE, 0, 0) };
-                    }
+            match V_SWALLOWED.with(|state| win_v(state, vk, down, pressed)) {
+                HotkeyAction::Pass => {}
+                HotkeyAction::Suppress => return 1,
+                HotkeyAction::Toggle => {
+                    // Mask Start before either key can be released.
+                    send(&[key(VK_DUMMY, false), key(VK_DUMMY, true)]);
+                    // SAFETY: posting to our own window.
+                    unsafe { PostMessageW(hwnd(), WM_TOGGLE, 0, 0) };
                     return 1;
                 }
-                if !down && V_SWALLOWED.swap(false, Ordering::Relaxed) {
-                    WIN_COMBO.store(true, Ordering::Relaxed);
-                    return 1;
-                }
-            }
-            if (vk == VK_LWIN || vk == VK_RWIN) && !down && WIN_COMBO.swap(false, Ordering::Relaxed) {
-                send(&[key(VK_DUMMY, false), key(VK_DUMMY, true)]);
             }
         }
     }
@@ -689,6 +845,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paste_uses_the_console_host_and_releases_modifiers_in_reverse_order() {
+        let events = |class| {
+            paste_keys(class)
+                .into_iter()
+                .map(|input| {
+                    // SAFETY: paste_keys only constructs keyboard events.
+                    let k = unsafe { input.Anonymous.ki };
+                    (k.wVk, k.dwFlags)
+                })
+                .collect::<Vec<_>>()
+        };
+        let up = KEYEVENTF_KEYUP;
+        let ext = KEYEVENTF_EXTENDEDKEY;
+        assert_eq!(
+            events("CASCADIA_HOSTING_WINDOW_CLASS"),
+            [(VK_CONTROL, 0), (VK_SHIFT, 0), (VK_V, 0), (VK_V, up), (VK_SHIFT, up), (VK_CONTROL, up)]
+        );
+        assert_eq!(
+            events("ConsoleWindowClass"),
+            [(VK_SHIFT, 0), (VK_INSERT, ext), (VK_INSERT, ext | up), (VK_SHIFT, up)]
+        );
+        assert_eq!(events("Chrome_WidgetWin_1"), [(VK_CONTROL, 0), (VK_V, 0), (VK_V, up), (VK_CONTROL, up)]);
+    }
+
+    #[test]
+    fn win_v_ignores_repeats_but_recovers_without_v_up() {
+        use HotkeyAction::{Pass, Suppress, Toggle};
+
+        let state = Cell::new(false);
+        for win in [VK_LWIN, VK_RWIN] {
+            let held = |vk| vk == win;
+            assert_eq!(win_v(&state, VK_V, true, held), Toggle);
+            assert_eq!(win_v(&state, VK_V, true, held), Suppress);
+            assert_eq!(win_v(&state, win, true, |_| false), Pass);
+            assert_eq!(win_v(&state, VK_V, true, held), Toggle);
+            assert_eq!(win_v(&state, win, false, held), Pass);
+            assert_eq!(win_v(&state, VK_V, true, |_| false), Pass);
+            assert_eq!(win_v(&state, VK_V, true, |vk| held(vk) || vk == VK_CONTROL), Pass);
+            assert_eq!(win_v(&state, VK_V, true, held), Toggle);
+            assert_eq!(win_v(&state, VK_V, false, held), Suppress);
+        }
+    }
+
+    #[test]
     fn cf_html_round_trip() {
         let data = cf_html("<b>Hi</b>");
         assert_eq!(html_fragment(&data).as_deref(), Some(&b"<b>Hi</b>"[..]));
@@ -703,7 +903,22 @@ mod tests {
     #[test]
     fn dib_round_trip_preserves_row_order_and_channels() {
         let image = image::RgbaImage::from_raw(1, 2, vec![255, 1, 2, 255, 3, 4, 255, 255]).unwrap();
-        let bmp = dib_to_bmp(&rgba_to_dib(&image)).unwrap();
+        let bmp = dib_to_bmp(&rgba_to_dib(&image, false)).unwrap();
         assert_eq!(image::load_from_memory(&bmp).unwrap().to_rgba8(), image);
+    }
+
+    #[test]
+    fn dibv5_preserves_transparency_without_png() {
+        let image = image::RgbaImage::from_raw(2, 1, vec![255, 1, 2, 0, 3, 4, 255, 128]).unwrap();
+        let bmp = dib_to_bmp(&rgba_to_dib(&image, true)).unwrap();
+        assert_eq!(image::load_from_memory(&bmp).unwrap().to_rgba8(), image);
+        assert!(dib_to_bmp(&bmp[14..90]).is_none());
+    }
+
+    #[test]
+    fn history_flag_ignores_allocator_padding_and_fails_closed() {
+        assert!(!can_record(&[0, 0, 0, 0, 255]));
+        assert!(!can_record(&[1]));
+        assert!(can_record(&[1, 0, 0, 0, 255]));
     }
 }

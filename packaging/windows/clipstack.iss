@@ -28,7 +28,9 @@ LicenseFile=..\..\LICENSE
 WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
-CloseApplications=yes
+; Older background builds have no top-level window to answer Restart Manager.
+CloseApplications=force
+CloseApplicationsFilter=Clipstack.exe
 
 [Files]
 Source: "..\..\dist\Clipstack.exe"; DestDir: "{app}"; Flags: ignoreversion
